@@ -112,6 +112,11 @@ select{font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px soli
         <select id="tKind"><option value="car">as CAR</option><option value="van">as VAN</option></select>
       </div>
       <div id="refs" class="refs"></div>
+      <div class="row" style="margin-top:10px">
+        <button id="bBg">🛣 Set empty road</button>
+        <button id="bForget" style="font-size:12px;padding:6px 10px">Forget learned</button>
+      </div>
+      <p class="hint" id="learnHint">Offline learning: take an "empty road" photo once (no toys on the road). Every Smart AI scan also teaches the offline AI.</p>
       <p class="hint" id="tHint">Put ONE toy in the white square in the middle of the camera, then press Add CAR or Add VAN. Do it for every toy (1–2 photos each).</p>
     </div>
 
@@ -162,6 +167,7 @@ select{font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px soli
 
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video'), cv = $('overlay'), ctx = cv.getContext('2d'), stage = $('stage');
@@ -193,6 +199,8 @@ const GEMINI_PROMPT = 'This is a top-down camera photo of a small toy road junct
   'Reply only with JSON like {"vehicles":[{"type":"car","box_2d":[100,200,300,400]}]}. Reply {"vehicles":[]} if there are none.';
 const snap = document.createElement('canvas');
 let refs = [], guideUntil = 0;
+const BG_W = 160, BG_H = 120;
+let learned = [], bgPixels = null, embModel = null, embCache = new Map(), offBoxes = [], offBusy = false;
 try { refs = JSON.parse(localStorage.getItem('qplus-refs') || '[]'); } catch (e) { refs = []; }
 let geminiBoxes = [], geminiFailUntil = 0, geminiBusy = false, discovered = false, noThinkCfg = false;
 let geminiModel = null;
@@ -234,7 +242,7 @@ function pill(id, text, on) { const p = $(id); p.textContent = text; p.classList
 // ---------- AI model ----------
 (window.cocoSsd ? cocoSsd.load({ base: 'lite_mobilenet_v2' }) : Promise.reject(new Error('offline AI files did not load'))).then(m => {
   model = m; pill('pModel', 'Offline AI: ready', true); log('AI model loaded');
-}).catch(e => { pill('pModel', 'Offline AI: failed'); log('AI model failed to load (internet needed): ' + e.message); });
+}).catch(e => { pill('pModel', 'Offline AI: failed'); log('Basic AI failed to load (internet needed): ' + e.message); });
 
 // ---------- camera ----------
 async function startCamera() {
@@ -275,7 +283,11 @@ async function tick() {
   try {
     if (geminiActive()) {
       draw([]);
+    } else if (offlineReady() && video.readyState >= 2 && video.videoWidth) {
+      if (!offBusy) { offBusy = true; try { await offlineSmart(); } finally { offBusy = false; } }
+      draw([]);
     } else if (model && video.readyState >= 2 && video.videoWidth) {
+      offBoxes = [];
       const preds = await model.detect(video, 40, 0.15);
       lastPreds = preds;
       countAndDecide(preds);
@@ -346,6 +358,7 @@ $('gB').onclick = () => { $('auto').checked = false; setGreen('B'); $('why').tex
 // ---------- teach the AI (reference photos of the real toys) ----------
 const TEACH_DEFAULT = 'Put ONE toy in the white square in the middle of the camera, then press Add CAR or Add VAN. Do it for every toy (1–2 photos each).';
 function saveRefs() {
+  setTimeout(() => { try { updateLearnHint(); } catch (e) {} }, 0);
   try { localStorage.setItem('qplus-refs', JSON.stringify(refs)); } catch (e) { log('Too many photos to keep – remove some'); }
   renderRefs();
 }
@@ -392,6 +405,129 @@ $('tFile').onchange = e => {
   e.target.value = '';
 };
 renderRefs();
+
+// ---------- offline learner: empty-road difference + MobileNet look-alike matching ----------
+try { learned = JSON.parse(localStorage.getItem('qplus-learned') || '[]'); } catch (e) { learned = []; }
+const bgCanvas = document.createElement('canvas'); bgCanvas.width = BG_W; bgCanvas.height = BG_H;
+const bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true });
+(function loadBg() {
+  let url = null; try { url = localStorage.getItem('qplus-bg'); } catch (e) {}
+  if (!url) return;
+  const img = new Image();
+  img.onload = () => { bgCtx.drawImage(img, 0, 0, BG_W, BG_H); bgPixels = bgCtx.getImageData(0, 0, BG_W, BG_H).data.slice(); updateLearnHint(); };
+  img.src = url;
+})();
+if (window.mobilenet) mobilenet.load({ version: 2, alpha: 0.5 }).then(m => { embModel = m; log('Offline learner ready'); updateLearnHint(); }).catch(e => log('Offline learner failed: ' + e.message));
+
+function examples() { return refs.concat(learned); }
+function offlineReady() { return !!(embModel && bgPixels && examples().some(e => e.kind === 'car') && examples().some(e => e.kind === 'van')); }
+function updateLearnHint() {
+  const nc = examples().filter(e => e.kind === 'car').length, nv = examples().length - nc;
+  const parts = [bgPixels ? '✅ empty road saved' : '❌ empty road not set', `${nc} car + ${nv} van examples`, embModel ? 'learner ready' : 'learner loading…'];
+  $('learnHint').textContent = 'Offline learning: ' + parts.join(' · ') + (offlineReady() ? ' → offline AI will recognise your toys.' : '');
+  if (!geminiActive()) pill('pModel', offlineReady() ? `Offline AI: learned (${examples().length})` : 'Offline AI: basic', true);
+}
+$('bBg').onclick = () => {
+  if (!video.videoWidth) { alert('Press "Start camera" first.'); return; }
+  bgCtx.drawImage(video, 0, 0, BG_W, BG_H);
+  bgPixels = bgCtx.getImageData(0, 0, BG_W, BG_H).data.slice();
+  try { localStorage.setItem('qplus-bg', bgCanvas.toDataURL('image/jpeg', 0.85)); } catch (e) {}
+  log('Empty road saved – keep the camera in this position'); updateLearnHint();
+};
+$('bForget').onclick = () => { learned = []; embCache.clear(); try { localStorage.removeItem('qplus-learned'); } catch (e) {} log('Learned examples cleared'); updateLearnHint(); };
+
+function cropCanvas(src, sx, sy, sw, sh, size = 128) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'); g.fillStyle = '#808080'; g.fillRect(0, 0, size, size);
+  const k = size / Math.max(sw, sh), dw = sw * k, dh = sh * k;
+  g.drawImage(src, sx, sy, sw, sh, (size - dw) / 2, (size - dh) / 2, dw, dh);
+  return c;
+}
+function learnFromScan(boxes) {                     // keep what Smart AI found as offline examples
+  const W = snap.width, H = snap.height;
+  for (const b of boxes) {
+    const pw = (b.x1 - b.x0) * 0.1, ph = (b.y1 - b.y0) * 0.1;
+    const x0 = Math.max(0, (b.x0 - pw) * W), y0 = Math.max(0, (b.y0 - ph) * H);
+    const x1 = Math.min(W, (b.x1 + pw) * W), y1 = Math.min(H, (b.y1 + ph) * H);
+    if (x1 - x0 < 8 || y1 - y0 < 8) continue;
+    learned.push({ kind: b.kind, data: cropCanvas(snap, x0, y0, x1 - x0, y1 - y0).toDataURL('image/jpeg', 0.8).split(',')[1] });
+  }
+  for (const k of ['car', 'van']) {                  // keep the newest 30 of each kind
+    const mine = learned.filter(e => e.kind === k);
+    if (mine.length > 30) { const drop = new Set(mine.slice(0, mine.length - 30)); learned = learned.filter(e => !drop.has(e)); }
+  }
+  try { localStorage.setItem('qplus-learned', JSON.stringify(learned)); } catch (e) { learned = learned.slice(-20); }
+  updateLearnHint();
+}
+function embedSync(source) {
+  return tf.tidy(() => {
+    const t = embModel.infer(source, true);
+    const v = t.dataSync(); let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1;
+    return Float32Array.from(v, x => x / n);
+  });
+}
+async function embExample(e) {
+  if (embCache.has(e.data)) return embCache.get(e.data);
+  const img = new Image(); img.src = 'data:image/jpeg;base64,' + e.data; await img.decode();
+  const v = embedSync(cropCanvas(img, 0, 0, img.width, img.height));
+  embCache.set(e.data, v); return v;
+}
+function findBlobs() {                               // things on the road that are not in the empty-road photo
+  bgCtx.drawImage(video, 0, 0, BG_W, BG_H);
+  const cur = bgCtx.getImageData(0, 0, BG_W, BG_H).data;
+  const N = BG_W * BG_H, mask = new Uint8Array(N);
+  let on = 0;
+  for (let i = 0; i < N; i++) {
+    const j = i * 4;
+    if (Math.abs(cur[j] - bgPixels[j]) + Math.abs(cur[j + 1] - bgPixels[j + 1]) + Math.abs(cur[j + 2] - bgPixels[j + 2]) > 70) { mask[i] = 1; on++; }
+  }
+  if (on > N * 0.45) return null;                     // hand in front / light changed
+  const seen = new Uint8Array(N), blobs = [], q = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    if (!mask[i] || seen[i]) continue;
+    let h = 0, t = 0, x0 = BG_W, y0 = BG_H, x1 = 0, y1 = 0, area = 0;
+    q[t++] = i; seen[i] = 1;
+    while (h < t) {
+      const p = q[h++], x = p % BG_W, y = (p / BG_W) | 0; area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {   // small gaps still join one toy
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= BG_W || ny >= BG_H) continue;
+        const n = ny * BG_W + nx;
+        if (mask[n] && !seen[n]) { seen[n] = 1; q[t++] = n; }
+      }
+    }
+    if (area >= 35) blobs.push({ x0: x0 / BG_W, y0: y0 / BG_H, x1: (x1 + 1) / BG_W, y1: (y1 + 1) / BG_H });
+  }
+  return blobs;
+}
+async function offlineSmart() {
+  const blobs = findBlobs();
+  if (!blobs) return;                                 // keep last result while a hand is in the way
+  const ex = examples(), exV = [];
+  for (const e of ex) exV.push(await embExample(e));
+  const vw = video.videoWidth, vh = video.videoHeight, found = [];
+  for (const b of blobs) {
+    const pw = (b.x1 - b.x0) * 0.1, ph = (b.y1 - b.y0) * 0.1;
+    const sx = Math.max(0, (b.x0 - pw) * vw), sy = Math.max(0, (b.y0 - ph) * vh);
+    const sw = Math.min(vw, (b.x1 + pw) * vw) - sx, sh = Math.min(vh, (b.y1 + ph) * vh) - sy;
+    const v = embedSync(cropCanvas(video, sx, sy, sw, sh));
+    const sims = exV.map((e, i) => { let d = 0; for (let k = 0; k < e.length; k++) d += e[k] * v[k]; return { d, kind: ex[i].kind }; }).sort((a, b) => b.d - a.d);
+    const top = sims.slice(0, 3), van = top.filter(t => t.kind === 'van').reduce((a, t) => a + t.d, 0), car = top.filter(t => t.kind === 'car').reduce((a, t) => a + t.d, 0);
+    found.push({ ...b, kind: van > car ? 'van' : 'car', sure: Math.round(top[0].d * 100) });
+  }
+  const raw = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
+  for (const b of found) {
+    const nx = (b.x0 + b.x1) / 2, ny = (b.y0 + b.y1) / 2;
+    b.road = inZone(zones.A, nx, ny) ? 'A' : inZone(zones.B, nx, ny) ? 'B' : null;
+    if (b.road) raw[b.road][b.kind]++;
+  }
+  offBoxes = found;
+  history.push(raw); if (history.length > 4) history.shift();
+  const avg = (r, k) => Math.round(history.reduce((s, h) => s + h[r][k], 0) / history.length);
+  applyCounts({ A: { car: avg('A', 'car'), van: avg('A', 'van') }, B: { car: avg('B', 'car'), van: avg('B', 'van') } });
+}
+updateLearnHint();
 
 // ---------- Gemini ----------
 function buildParts(live) {
@@ -498,6 +634,7 @@ async function geminiLoop() {
     try {
       const boxes = await askGemini(key);
       geminiBoxes = boxes; geminiFailUntil = 0;
+      try { learnFromScan(boxes); } catch (e) {}
       const c = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
       for (const b of boxes) {
         const nx = (b.x0 + b.x1) / 2, ny = (b.y0 + b.y1) / 2;
@@ -577,6 +714,17 @@ function draw(preds) {
       const col = b.road === 'A' ? '#3b82f6' : b.road === 'B' ? '#f59e0b' : '#9ca3af';
       ctx.strokeStyle = col; ctx.lineWidth = lw * 1.3; ctx.strokeRect(x, y, w, h);
       const label = `${b.kind.toUpperCase()} · AI`;
+      const tw = ctx.measureText(label).width + 8;
+      ctx.fillStyle = col; ctx.fillRect(x, Math.max(0, y - fs - 6), tw, fs + 6);
+      ctx.fillStyle = '#000'; ctx.fillText(label, x + 4, Math.max(fs, y - 6));
+    }
+    preds = [];
+  } else if (offlineReady()) {
+    for (const b of offBoxes) {
+      const x = b.x0 * vw, y = b.y0 * vh, w = (b.x1 - b.x0) * vw, h = (b.y1 - b.y0) * vh;
+      const col = b.road === 'A' ? '#3b82f6' : b.road === 'B' ? '#f59e0b' : '#9ca3af';
+      ctx.strokeStyle = col; ctx.lineWidth = lw * 1.3; ctx.setLineDash([lw * 2, lw * 2]); ctx.strokeRect(x, y, w, h); ctx.setLineDash([]);
+      const label = `${b.kind.toUpperCase()} · learned`;
       const tw = ctx.measureText(label).width + 8;
       ctx.fillStyle = col; ctx.fillRect(x, Math.max(0, y - fs - 6), tw, fs + 6);
       ctx.fillStyle = '#000'; ctx.fillText(label, x + 4, Math.max(fs, y - 6));
