@@ -65,7 +65,7 @@ select{font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px soli
       <canvas id="overlay"></canvas>
       <div id="placeholder">Press "Start camera". Hold the phone above the junction so Road A and Road B are both in view.</div>
     </div>
-    <p class="hint">Blue box = Road A, orange box = Road B. Only vehicles inside a box are counted. Car = car, motorbike, tuk-tuk. Van = van, bus, lorry.</p>
+    <p class="hint">Blue box = Road A, orange box = Road B. Only vehicles inside a box are counted. <b>Wrong CAR/VAN label? Tap the box on the picture to fix it – the AI learns it.</b></p>
   </section>
 
   <section>
@@ -382,7 +382,21 @@ function cropToRef(src, sx, sy, sw, sh) {
 function addFromCamera(kind) {
   if (!video.videoWidth) { alert('Press "Start camera" first.'); guideUntil = Date.now() + 5000; return; }
   const vw = video.videoWidth, vh = video.videoHeight, side = Math.min(vw, vh) * 0.6;
-  refs.push({ kind, data: cropToRef(video, (vw - side) / 2, (vh - side) / 2, side, side) });
+  let tight = null;
+  if (bgPixels) {                                     // find the toy inside the teach area and crop it tightly
+    const blobs = findBlobs() || [], cx = 0.5, cy = 0.5, hx = side / vw / 2, hy = side / vh / 2;
+    const inside = blobs.filter(b => { const x = (b.x0 + b.x1) / 2, y = (b.y0 + b.y1) / 2; return Math.abs(x - cx) < hx && Math.abs(y - cy) < hy; });
+    inside.sort((a, b) => (b.x1 - b.x0) * (b.y1 - b.y0) - (a.x1 - a.x0) * (a.y1 - a.y0));
+    tight = inside[0] || null;
+  }
+  if (tight) {
+    const pw = (tight.x1 - tight.x0) * 0.1, ph = (tight.y1 - tight.y0) * 0.1;
+    const sx = Math.max(0, (tight.x0 - pw) * vw), sy = Math.max(0, (tight.y0 - ph) * vh);
+    const sw = Math.min(vw, (tight.x1 + pw) * vw) - sx, sh = Math.min(vh, (tight.y1 + ph) * vh) - sy;
+    refs.push({ kind, size: (tight.x1 - tight.x0) * (tight.y1 - tight.y0), data: cropCanvas(video, sx, sy, sw, sh, 256).toDataURL('image/jpeg', 0.8).split(',')[1] });
+  } else {
+    refs.push({ kind, data: cropToRef(video, (vw - side) / 2, (vh - side) / 2, side, side) });
+  }
   if (refs.length > 12) refs.shift();
   guideUntil = Date.now() + 3000;
   saveRefs(); log(`Taught AI a new ${kind.toUpperCase()} photo`);
@@ -450,7 +464,7 @@ function learnFromScan(boxes) {                     // keep what Smart AI found 
     const x0 = Math.max(0, (b.x0 - pw) * W), y0 = Math.max(0, (b.y0 - ph) * H);
     const x1 = Math.min(W, (b.x1 + pw) * W), y1 = Math.min(H, (b.y1 + ph) * H);
     if (x1 - x0 < 8 || y1 - y0 < 8) continue;
-    learned.push({ kind: b.kind, data: cropCanvas(snap, x0, y0, x1 - x0, y1 - y0).toDataURL('image/jpeg', 0.8).split(',')[1] });
+    learned.push({ kind: b.kind, size: (b.x1 - b.x0) * (b.y1 - b.y0), data: cropCanvas(snap, x0, y0, x1 - x0, y1 - y0).toDataURL('image/jpeg', 0.8).split(',')[1] });
   }
   for (const k of ['car', 'van']) {                  // keep the newest 30 of each kind
     const mine = learned.filter(e => e.kind === k);
@@ -506,6 +520,8 @@ async function offlineSmart() {
   if (!blobs) return;                                 // keep last result while a hand is in the way
   const ex = examples(), exV = [];
   for (const e of ex) exV.push(await embExample(e));
+  const med = k => { const a = ex.filter(e => e.kind === k && e.size).map(e => e.size).sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; };
+  const sizeMed = { car: med('car'), van: med('van') };
   const vw = video.videoWidth, vh = video.videoHeight, found = [];
   for (const b of blobs) {
     const pw = (b.x1 - b.x0) * 0.1, ph = (b.y1 - b.y0) * 0.1;
@@ -513,8 +529,11 @@ async function offlineSmart() {
     const sw = Math.min(vw, (b.x1 + pw) * vw) - sx, sh = Math.min(vh, (b.y1 + ph) * vh) - sy;
     const v = embedSync(cropCanvas(video, sx, sy, sw, sh));
     const sims = exV.map((e, i) => { let d = 0; for (let k = 0; k < e.length; k++) d += e[k] * v[k]; return { d, kind: ex[i].kind }; }).sort((a, b) => b.d - a.d);
-    const top = sims.slice(0, 3), van = top.filter(t => t.kind === 'van').reduce((a, t) => a + t.d, 0), car = top.filter(t => t.kind === 'car').reduce((a, t) => a + t.d, 0);
-    found.push({ ...b, kind: van > car ? 'van' : 'car', sure: Math.round(top[0].d * 100) });
+    const best = k => { const a = sims.filter(t => t.kind === k).slice(0, 2); return a.length ? a.reduce((x, t) => x + t.d, 0) / a.length : -1; };
+    const size = (b.x1 - b.x0) * (b.y1 - b.y0);
+    const sizeFit = k => sizeMed[k] ? -Math.abs(Math.log(size / sizeMed[k])) * 0.06 : 0;   // vans are usually bigger toys
+    const sc = { car: best('car') + sizeFit('car'), van: best('van') + sizeFit('van') };
+    found.push({ ...b, kind: sc.van > sc.car ? 'van' : 'car', sure: Math.round(Math.max(sc.car, sc.van) * 100) });
   }
   const raw = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
   for (const b of found) {
@@ -532,17 +551,18 @@ updateLearnHint();
 // ---------- Gemini ----------
 function buildParts(live) {
   const parts = [];
-  if (refs.length) {
+  const allRefs = refs.concat(learned.filter(e => e.fixed).slice(-4));
+  if (allRefs.length) {
     parts.push({ text: 'Reference photos of the exact toy vehicles used on this junction. Each one is labelled CAR or VAN:' });
-    refs.forEach((r, i) => {
+    allRefs.forEach((r, i) => {
       parts.push({ text: `Reference ${i + 1}: ${r.kind.toUpperCase()}` });
       parts.push({ inline_data: { mime_type: 'image/jpeg', data: r.data } });
     });
     parts.push({ text: 'Live camera photo:' });
   }
   parts.push({ inline_data: { mime_type: 'image/jpeg', data: live } });
-  parts.push({ text: GEMINI_PROMPT + (refs.length ?
-    ' Use the reference photos: a vehicle is "car" or "van" according to the reference toy it matches (same shape and colour), even if it looks different from a real car or van. Report only vehicles that match one of the reference toys, each toy at most once.' : '') });
+  parts.push({ text: GEMINI_PROMPT + (allRefs.length ?
+    ' Use the reference photos: compare each vehicle with BOTH the CAR and the VAN references and pick the one with the same shape, size and colour, even if it looks different from a real car or van. Vans are usually longer and taller than the cars. The photo can contain cars and vans at the same time – decide each vehicle separately. Report only vehicles that match a reference toy.' : '') });
   return parts;
 }
 
@@ -767,7 +787,25 @@ function startZone(r) {
 }
 $('bZoneA').onclick = () => startZone('A');
 $('bZoneB').onclick = () => startZone('B');
-cv.addEventListener('pointerdown', e => { if (!drawingZone) return; cv.setPointerCapture(e.pointerId); dragStart = toNorm(e); });
+cv.addEventListener('pointerdown', e => {
+  if (!drawingZone) { fixBoxAt(toNorm(e)); return; }
+  cv.setPointerCapture(e.pointerId); dragStart = toNorm(e);
+});
+function fixBoxAt(pt) {                               // tap a wrong CAR/VAN box to flip it – the AI learns the fix
+  const list = geminiActive() ? geminiBoxes : offlineReady() ? offBoxes : [];
+  const b = list.find(b => pt.x >= b.x0 && pt.x <= b.x1 && pt.y >= b.y0 && pt.y <= b.y1);
+  if (!b || !video.videoWidth) return;
+  b.kind = b.kind === 'car' ? 'van' : 'car';
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const sx = Math.max(0, b.x0 * vw), sy = Math.max(0, b.y0 * vh), sw = Math.min(vw, b.x1 * vw) - sx, sh = Math.min(vh, b.y1 * vh) - sy;
+  learned.push({ kind: b.kind, fixed: true, size: (b.x1 - b.x0) * (b.y1 - b.y0), data: cropCanvas(video, sx, sy, sw, sh).toDataURL('image/jpeg', 0.8).split(',')[1] });
+  try { localStorage.setItem('qplus-learned', JSON.stringify(learned)); } catch (err) {}
+  const c = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
+  for (const x of list) if (x.road) c[x.road][x.kind]++;
+  history = []; applyCounts(c); updateLearnHint();
+  log(`Corrected to ${b.kind.toUpperCase()} – AI learned this toy`);
+  draw(lastPreds);
+}
 cv.addEventListener('pointermove', e => { if (drawingZone && dragStart) { dragStart.cur = toNorm(e); draw(lastPreds); } });
 cv.addEventListener('pointerup', e => {
   if (!drawingZone || !dragStart) return;
