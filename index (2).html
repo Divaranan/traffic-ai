@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Smart Traffic Junction</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--line:#2a2f3a;--text:#e8eaf0;--mute:#98a1b1;--a:#3b82f6;--b:#f59e0b;--go:#22c55e;--stop:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line)}
+h1{font-size:17px;margin:0;font-weight:600}
+.pills{display:flex;gap:6px;flex-wrap:wrap}
+.pill{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--card);color:var(--mute);border:1px solid var(--line)}
+.pill.on{color:#bbf7d0;border-color:#166534;background:#052e16}
+main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(290px,1fr);gap:14px;padding:14px;max-width:1200px;margin:auto}
+@media(max-width:820px){main{grid-template-columns:1fr;padding:10px}}
+.stage{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3;touch-action:none}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.stage.drawing{outline:3px dashed #fff;outline-offset:-3px}
+#placeholder{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;color:var(--mute);padding:20px;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+.card h3{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}
+.roads{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.road{border-radius:10px;padding:10px;border:2px solid var(--line);background:#11141a}
+.road.go{border-color:var(--go)}
+.road .name{display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:15px}
+.dot{width:14px;height:14px;border-radius:50%;background:var(--stop)}
+.road.go .dot{background:var(--go)}
+.big{font-size:42px;font-weight:700;line-height:1.1;margin-top:4px}
+.sub{font-size:13px;color:var(--mute)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{font:inherit;font-size:14px;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:#232836;color:var(--text);cursor:pointer}
+button.primary{background:#2563eb;border-color:#2563eb}
+button.a{border-color:var(--a)} button.b{border-color:var(--b)}
+button:disabled{opacity:.45;cursor:default}
+label{font-size:13px;color:var(--mute)}
+input[type=range]{flex:1;min-width:120px}
+#log{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--mute);height:120px;overflow:auto;white-space:pre-wrap;margin:0}
+.hint{font-size:12px;color:var(--mute);margin:6px 0 0;line-height:1.5}
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Smart Traffic Junction</h1>
+  <div class="pills">
+    <span id="pAI" class="pill">AI Vision: off</span>
+    <span id="pModel" class="pill">Offline AI: loading…</span>
+    <span id="pCam" class="pill">Camera: off</span>
+    <span id="pLink" class="pill">ESP32: not connected</span>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div id="stage" class="stage">
+      <video id="video" playsinline muted autoplay></video>
+      <canvas id="overlay"></canvas>
+      <div id="placeholder">Press "Start camera". Hold the phone above the junction so Road A and Road B are both in view.</div>
+    </div>
+    <p class="hint">Blue box = Road A, orange box = Road B. Only vehicles inside a box are counted. Car = car, motorbike, tuk-tuk. Van = van, bus, lorry.</p>
+  </section>
+
+  <section>
+    <div class="card">
+      <h3>1. Start</h3>
+      <div class="row">
+        <button id="bCam" class="primary">Start camera</button>
+        <button id="bFlip" disabled>Flip camera</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="bBle">Connect Bluetooth</button>
+        <button id="bUsb">Connect USB cable</button>
+      </div>
+      <p class="hint">Phone / tablet: Bluetooth. Laptop: USB cable or Bluetooth. Use Chrome.</p>
+    </div>
+
+    <div class="card">
+      <h3>AI brain</h3>
+      <div class="row">
+        <label><input type="radio" name="mode" value="gemini" checked> Smart AI · Car / Van model</label>
+        <label><input type="radio" name="mode" value="coco"> Basic AI (offline)</label>
+      </div>
+      <div class="row" id="keyRow" style="margin-top:8px">
+        <input id="gkey" type="password" placeholder="Paste AI access key (only once)" autocomplete="off" style="flex:1;min-width:160px;font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px solid var(--line);background:#11141a;color:var(--text)">
+        <button id="bKey">Save key</button>
+      </div>
+      <div class="row" id="keyOk" style="margin-top:8px;display:none">
+        <span class="sub">✅ AI model connected</span>
+        <button id="bChange" style="padding:4px 10px;font-size:12px">Change key</button>
+      </div>
+      <div class="row" style="margin-top:8px"><label for="gint">AI scan every</label><input type="range" id="gint" min="3" max="15" value="5"><span id="gintV" class="sub">5 s</span></div>
+      <p class="hint" id="aiSays">Paste the AI access key once. It is saved on this device and used automatically next time.</p>
+    </div>
+
+    <div class="card">
+      <h3>2. Live count</h3>
+      <div class="roads">
+        <div id="rA" class="road">
+          <div class="name"><span style="color:var(--a)">Road A</span><span class="dot"></span></div>
+          <div class="big" id="tA">0</div>
+          <div class="sub">Car <b id="cA">0</b> · Van <b id="vA">0</b></div>
+        </div>
+        <div id="rB" class="road">
+          <div class="name"><span style="color:var(--b)">Road B</span><span class="dot"></span></div>
+          <div class="big" id="tB">0</div>
+          <div class="sub">Car <b id="cB">0</b> · Van <b id="vB">0</b></div>
+        </div>
+      </div>
+      <p class="hint" id="why">Waiting for vehicles…</p>
+    </div>
+
+    <div class="card">
+      <h3>3. Road boxes</h3>
+      <div class="row">
+        <button id="bZoneA" class="a">Draw Road A box</button>
+        <button id="bZoneB" class="b">Draw Road B box</button>
+      </div>
+      <p class="hint">Tap a button, then drag on the camera picture over that road.</p>
+    </div>
+
+    <div class="card">
+      <h3>4. Settings</h3>
+      <div class="row"><label><input type="checkbox" id="auto" checked> AI decides the green light</label></div>
+      <div class="row" style="margin-top:8px"><label for="conf">AI sureness</label><input type="range" id="conf" min="15" max="80" value="35"><span id="confV" class="sub">35%</span></div>
+      <div class="row" style="margin-top:8px"><label for="maxg">Max green</label><input type="range" id="maxg" min="10" max="60" value="20"><span id="maxgV" class="sub">20 s</span></div>
+      <div class="row" style="margin-top:8px">
+        <button id="gA" class="a">Green A (manual)</button>
+        <button id="gB" class="b">Green B (manual)</button>
+      </div>
+      <p class="hint">Toys not detected? Lower "AI sureness". Wrong things counted? Raise it. Max green: a road with vehicles never waits longer than this.</p>
+    </div>
+
+    <div class="card">
+      <h3>Log</h3>
+      <pre id="log"></pre>
+    </div>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), cv = $('overlay'), ctx = cv.getContext('2d'), stage = $('stage');
+
+// ---------- settings ----------
+const CAR_CLASSES = ['car', 'motorcycle'];
+const VAN_CLASSES = ['truck', 'bus'];
+const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+const GEMINI_PROMPT = 'This is a top-down camera photo of a small toy road junction. Find every toy vehicle in the picture. ' +
+  'Type "van" = van, minibus, bus, lorry, truck. Type "car" = car, jeep, tuk-tuk, three-wheeler, motorbike. ' +
+  'Ignore hands, people and anything that is not a vehicle. For each vehicle give box_2d as [ymin, xmin, ymax, xmax] normalised to 0-1000. ' +
+  'Reply only with JSON like {"vehicles":[{"type":"car","box_2d":[100,200,300,400]}]}. Reply {"vehicles":[]} if there are none.';
+const snap = document.createElement('canvas');
+let geminiBoxes = [], geminiFailUntil = 0, geminiBusy = false, discovered = false;
+let geminiModel = null;
+try { geminiModel = localStorage.getItem('qplus-gmodel'); } catch (e) {}
+const mode = () => document.querySelector('input[name=mode]:checked').value;
+const geminiActive = () => mode() === 'gemini' && getKey() && Date.now() >= geminiFailUntil;
+function getKey() { return ($('gkey').value || '').trim(); }
+try { $('gkey').value = localStorage.getItem('qplus-gkey') || ''; } catch (e) {}
+(() => {                                   // key from a private link: ...index.html#key=AIza...
+  const m = location.hash.match(/key=([A-Za-z0-9_\-]+)/);
+  if (!m) return;
+  $('gkey').value = m[1];
+  try { localStorage.setItem('qplus-gkey', m[1]); } catch (e) {}
+  window.history.replaceState(null, '', location.pathname + location.search);   // hide the key from the address bar
+})();
+
+const MIN_HOLD = 8000;                 // ms a green is kept before the AI may switch to the busier road
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+let model = null, stream = null, facing = 'environment';
+let link = null, sendChain = Promise.resolve();
+let green = null, greenAt = 0, lastCountMsg = '';
+let drawingZone = null, dragStart = null;
+let history = [];                      // last few raw counts, for smoothing
+let lastPreds = [];
+
+let zones = { A: { x: .03, y: .08, w: .45, h: .84 }, B: { x: .52, y: .08, w: .45, h: .84 } };
+try { const z = JSON.parse(localStorage.getItem('qplus-zones')); if (z && z.A && z.B) zones = z; } catch (e) {}
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  const el = $('log');
+  el.textContent = (`${t}  ${msg}\n` + el.textContent).slice(0, 4000);
+}
+function pill(id, text, on) { const p = $(id); p.textContent = text; p.classList.toggle('on', !!on); }
+
+// ---------- AI model ----------
+cocoSsd.load({ base: 'lite_mobilenet_v2' }).then(m => {
+  model = m; pill('pModel', 'Offline AI: ready', true); log('AI model loaded');
+}).catch(e => { pill('pModel', 'Offline AI: failed'); log('AI model failed to load (internet needed): ' + e.message); });
+
+// ---------- camera ----------
+async function startCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) { alert('Camera not available. Open this page in Chrome over https (or as a file on a laptop).'); return; }
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  } catch (e) { alert('Camera blocked: ' + e.message); return; }
+  video.srcObject = stream;
+  await video.play().catch(() => {});
+  $('placeholder').style.display = 'none';
+  $('bFlip').disabled = false;
+  $('bCam').textContent = 'Restart camera';
+  pill('pCam', 'Camera: on', true);
+  try { await navigator.wakeLock?.request('screen'); } catch (e) {}
+}
+$('bCam').onclick = startCamera;
+$('bFlip').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera(); };
+
+// ---------- detection loop ----------
+async function tick() {
+  try {
+    if (geminiActive()) {
+      draw([]);
+    } else if (model && video.readyState >= 2 && video.videoWidth) {
+      const preds = await model.detect(video, 40, 0.15);
+      lastPreds = preds;
+      countAndDecide(preds);
+      draw(preds);
+    } else draw([]);
+  } catch (e) { log('detect error: ' + e.message); }
+  setTimeout(tick, 350);
+}
+tick();
+
+function inZone(z, nx, ny) { return nx >= z.x && nx <= z.x + z.w && ny >= z.y && ny <= z.y + z.h; }
+
+function classify(p) {
+  if (CAR_CLASSES.includes(p.class)) return 'car';
+  if (VAN_CLASSES.includes(p.class)) return 'van';
+  return null;
+}
+
+function countAndDecide(preds) {
+  const conf = $('conf').value / 100;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const raw = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
+  for (const p of preds) {
+    const kind = classify(p);
+    if (!kind || p.score < conf) continue;
+    const [x, y, w, h] = p.bbox;
+    const nx = (x + w / 2) / vw, ny = (y + h / 2) / vh;
+    for (const r of ['A', 'B']) if (inZone(zones[r], nx, ny)) { raw[r][kind]++; break; }
+  }
+  history.push(raw); if (history.length > 5) history.shift();
+  const avg = (r, k) => Math.round(history.reduce((s, h) => s + h[r][k], 0) / history.length);
+  applyCounts({ A: { car: avg('A', 'car'), van: avg('A', 'van') }, B: { car: avg('B', 'car'), van: avg('B', 'van') } });
+}
+
+function applyCounts(c) {
+  const tA = c.A.car + c.A.van, tB = c.B.car + c.B.van;
+
+  $('cA').textContent = c.A.car; $('vA').textContent = c.A.van; $('tA').textContent = tA;
+  $('cB').textContent = c.B.car; $('vB').textContent = c.B.van; $('tB').textContent = tB;
+
+  const msg = `#${c.A.car},${c.A.van},${c.B.car},${c.B.van}`;
+  if (msg !== lastCountMsg) { lastCountMsg = msg; send(msg); }
+
+  if (!$('auto').checked) return;
+  const now = Date.now(), maxGreen = $('maxg').value * 1000;
+  let want = green, why = '';
+  if (!green) {
+    if (tA + tB > 0) { want = tA >= tB ? 'A' : 'B'; why = `First green to Road ${want} (more vehicles).`; }
+  } else {
+    const other = green === 'A' ? 'B' : 'A';
+    const cur = green === 'A' ? tA : tB, oth = green === 'A' ? tB : tA;
+    const held = now - greenAt;
+    if (held >= MIN_HOLD && oth > cur) { want = other; why = `Road ${other} has more vehicles (${oth} vs ${cur}).`; }
+    else if (oth > 0 && held >= maxGreen) { want = other; why = `Road ${other} waited ${Math.round(held / 1000)} s, its turn.`; }
+  }
+  if (want && want !== green) { setGreen(want); $('why').textContent = why; log('AI: ' + why); }
+}
+
+function setGreen(r) {
+  green = r; greenAt = Date.now();
+  $('rA').classList.toggle('go', r === 'A');
+  $('rB').classList.toggle('go', r === 'B');
+  send(r);
+}
+$('gA').onclick = () => { $('auto').checked = false; setGreen('A'); $('why').textContent = 'Manual: Road A'; };
+$('gB').onclick = () => { $('auto').checked = false; setGreen('B'); $('why').textContent = 'Manual: Road B'; };
+
+// ---------- Gemini ----------
+async function askGemini(key) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const w = 640, h = Math.round(640 * vh / vw);
+  snap.width = w; snap.height = h;
+  snap.getContext('2d').drawImage(video, 0, 0, w, h);
+  const data = snap.toDataURL('image/jpeg', 0.75).split(',')[1];
+  const body = JSON.stringify({
+    contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data } }, { text: GEMINI_PROMPT }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0 }
+  });
+  const list = geminiModel ? [geminiModel, ...GEMINI_MODELS.filter(m => m !== geminiModel)] : GEMINI_MODELS;
+  let lastErr = 'no model worked';
+  for (const m of list) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body
+    });
+    const txt = await res.text();
+    if (res.status === 404 || (res.status === 429 && /limit: 0/.test(txt)) || (res.status === 400 && /not (found|supported)/i.test(txt))) {
+      lastErr = 'AI model not available for this key'; continue;
+    }
+    if (!res.ok) {
+      const msg = (() => { try { return JSON.parse(txt).error.message; } catch (e) { return txt.slice(0, 120); } })();
+      const err = new Error(`${res.status}: ${String(msg).replace(/gemini|google|generativelanguage[^ ]*/gi, 'AI')}`); err.status = res.status; throw err;
+    }
+    if (geminiModel !== m) { geminiModel = m; try { localStorage.setItem('qplus-gmodel', m); } catch (e) {} log('AI model loaded'); }
+    const j = JSON.parse(txt);
+    let out = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+    out = out.replace(/^```(json)?/i, '').replace(/```$/, '').trim();
+    const parsed = JSON.parse(out);
+    return (parsed.vehicles || []).filter(v => Array.isArray(v.box_2d) && v.box_2d.length === 4).map(v => {
+      const [y0, x0, y1, x1] = v.box_2d.map(Number);
+      return { kind: /van|bus|lorry|truck/i.test(v.type || '') ? 'van' : 'car', x0: x0 / 1000, y0: y0 / 1000, x1: x1 / 1000, y1: y1 / 1000 };
+    });
+  }
+  if (!discovered) {                                  // ask Google which models this key can use
+    discovered = true;
+    try {
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } });
+      const j = await r.json();
+      const names = (j.models || [])
+        .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+        .map(m => m.name.replace('models/', ''))
+        .filter(n => /gemini/.test(n) && !/tts|image|embed|audio|live|veo|imagen|robotics/.test(n) && !GEMINI_MODELS.includes(n));
+      names.sort((a, b) => (/flash|hydrogen/.test(b) ? 1 : 0) - (/flash|hydrogen/.test(a) ? 1 : 0));
+      if (names.length) { GEMINI_MODELS.push(...names); log('AI: model list updated'); return askGemini(key); }
+    } catch (e) {}
+  }
+  throw new Error(lastErr);
+}
+
+async function geminiLoop() {
+  let wait = $('gint').value * 1000;
+  const key = getKey();
+  if (mode() === 'gemini' && key && video.readyState >= 2 && video.videoWidth && !geminiBusy) {
+    geminiBusy = true;
+    const t0 = performance.now();
+    try {
+      const boxes = await askGemini(key);
+      geminiBoxes = boxes; geminiFailUntil = 0;
+      const c = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
+      for (const b of boxes) {
+        const nx = (b.x0 + b.x1) / 2, ny = (b.y0 + b.y1) / 2;
+        b.road = inZone(zones.A, nx, ny) ? 'A' : inZone(zones.B, nx, ny) ? 'B' : null;
+        if (b.road) c[b.road][b.kind]++;
+      }
+      applyCounts(c);
+      const ms = Math.round(performance.now() - t0);
+      pill('pAI', `AI Vision: ${ms} ms`, true);
+      $('aiSays').textContent = `AI sees → Road A: ${c.A.car} car, ${c.A.van} van  ·  Road B: ${c.B.car} car, ${c.B.van} van`;
+    } catch (e) {
+      const rate = e.status === 429;
+      geminiFailUntil = Date.now() + (rate ? 60000 : 20000);
+      if (rate) wait = Math.max(wait, 15000);
+      geminiBoxes = []; history = [];
+      pill('pAI', rate ? 'AI Vision: busy, using basic AI' : 'AI Vision: error, using basic AI');
+      $('aiSays').textContent = 'AI Vision problem: ' + e.message + ' (basic AI is counting for now)';
+      log('AI Vision: ' + e.message);
+    }
+    geminiBusy = false;
+  } else if (mode() === 'gemini' && !key) {
+    pill('pAI', 'AI Vision: add key');
+  } else if (mode() === 'gemini' && key && !(video.readyState >= 2)) {
+    pill('pAI', 'AI Vision: start camera', true);
+  }
+  setTimeout(geminiLoop, wait);
+}
+geminiLoop();
+
+function showKeyState() {
+  const has = !!getKey();
+  $('keyRow').style.display = has ? 'none' : 'flex';
+  $('keyOk').style.display = has ? 'flex' : 'none';
+  if (mode() === 'gemini') pill('pAI', has ? 'AI Vision: ready' : 'AI Vision: add key', has);
+}
+function saveKey() {
+  const k = getKey();
+  if (k && k.length < 20) return;                     // still typing
+  try { k ? localStorage.setItem('qplus-gkey', k) : localStorage.removeItem('qplus-gkey'); } catch (e) {}
+  geminiFailUntil = 0; geminiModel = null; discovered = false;
+  try { localStorage.removeItem('qplus-gmodel'); } catch (e) {}
+  log(k ? 'AI access key saved on this device' : 'AI access key removed');
+  $('aiSays').textContent = k ? 'AI model connected. Press "Start camera" – counting starts in a few seconds.' : 'Paste the AI access key once. It is saved on this device and used automatically next time.';
+  showKeyState();
+}
+$('bKey').onclick = saveKey;
+$('gkey').addEventListener('input', saveKey);           // auto-save when pasted
+$('gkey').addEventListener('paste', () => setTimeout(saveKey, 0));
+$('bChange').onclick = () => { $('gkey').value = ''; saveKey(); $('gkey').focus(); };
+showKeyState();
+$('gint').oninput = () => $('gintV').textContent = $('gint').value + ' s';
+document.querySelectorAll('input[name=mode]').forEach(r => r.onchange = () => { history = []; geminiBoxes = []; geminiFailUntil = 0; });
+
+// ---------- drawing ----------
+function draw(preds) {
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  if (cv.width !== vw || cv.height !== vh) { cv.width = vw; cv.height = vh; }
+  ctx.clearRect(0, 0, vw, vh);
+  const lw = Math.max(2, vw / 220), fs = Math.max(14, vw / 32);
+  ctx.font = `600 ${fs}px system-ui, sans-serif`;
+  for (const [r, col] of [['A', '#3b82f6'], ['B', '#f59e0b']]) {
+    const z = zones[r];
+    ctx.strokeStyle = col; ctx.lineWidth = lw * 1.5; ctx.setLineDash([lw * 4, lw * 3]);
+    ctx.strokeRect(z.x * vw, z.y * vh, z.w * vw, z.h * vh);
+    ctx.setLineDash([]);
+    ctx.fillStyle = col; ctx.fillText(`ROAD ${r}${green === r ? '  GO' : ''}`, z.x * vw + 6, z.y * vh + fs + 4);
+  }
+  if (geminiActive()) {
+    for (const b of geminiBoxes) {
+      const x = b.x0 * vw, y = b.y0 * vh, w = (b.x1 - b.x0) * vw, h = (b.y1 - b.y0) * vh;
+      const col = b.road === 'A' ? '#3b82f6' : b.road === 'B' ? '#f59e0b' : '#9ca3af';
+      ctx.strokeStyle = col; ctx.lineWidth = lw * 1.3; ctx.strokeRect(x, y, w, h);
+      const label = `${b.kind.toUpperCase()} · AI`;
+      const tw = ctx.measureText(label).width + 8;
+      ctx.fillStyle = col; ctx.fillRect(x, Math.max(0, y - fs - 6), tw, fs + 6);
+      ctx.fillStyle = '#000'; ctx.fillText(label, x + 4, Math.max(fs, y - 6));
+    }
+    preds = [];
+  }
+  const conf = $('conf').value / 100;
+  for (const p of preds) {
+    const kind = classify(p);
+    if (!kind || p.score < conf) continue;
+    const [x, y, w, h] = p.bbox;
+    const nx = (x + w / 2) / vw, ny = (y + h / 2) / vh;
+    const road = inZone(zones.A, nx, ny) ? 'A' : inZone(zones.B, nx, ny) ? 'B' : null;
+    const col = road === 'A' ? '#3b82f6' : road === 'B' ? '#f59e0b' : '#9ca3af';
+    ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.strokeRect(x, y, w, h);
+    const label = `${kind.toUpperCase()} ${Math.round(p.score * 100)}%`;
+    const tw = ctx.measureText(label).width + 8;
+    ctx.fillStyle = col; ctx.fillRect(x, Math.max(0, y - fs - 6), tw, fs + 6);
+    ctx.fillStyle = '#000'; ctx.fillText(label, x + 4, Math.max(fs, y - 6));
+  }
+  if (drawingZone && dragStart && dragStart.cur) {
+    const a = dragStart, b = dragStart.cur;
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = lw;
+    ctx.strokeRect(Math.min(a.x, b.x) * vw, Math.min(a.y, b.y) * vh, Math.abs(b.x - a.x) * vw, Math.abs(b.y - a.y) * vh);
+  }
+}
+
+// ---------- road boxes (drag on the picture) ----------
+function toNorm(ev) {
+  const r = cv.getBoundingClientRect();
+  const vw = cv.width, vh = cv.height;
+  const s = Math.min(r.width / vw, r.height / vh);
+  const dw = vw * s, dh = vh * s, ox = (r.width - dw) / 2, oy = (r.height - dh) / 2;
+  const clamp = v => Math.min(1, Math.max(0, v));
+  return { x: clamp((ev.clientX - r.left - ox) / dw), y: clamp((ev.clientY - r.top - oy) / dh) };
+}
+function startZone(r) {
+  drawingZone = r; stage.classList.add('drawing');
+  log(`Drag on the picture to draw the Road ${r} box`);
+}
+$('bZoneA').onclick = () => startZone('A');
+$('bZoneB').onclick = () => startZone('B');
+cv.addEventListener('pointerdown', e => { if (!drawingZone) return; cv.setPointerCapture(e.pointerId); dragStart = toNorm(e); });
+cv.addEventListener('pointermove', e => { if (drawingZone && dragStart) { dragStart.cur = toNorm(e); draw(lastPreds); } });
+cv.addEventListener('pointerup', e => {
+  if (!drawingZone || !dragStart) return;
+  const a = dragStart, b = toNorm(e);
+  const z = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
+  if (z.w > .05 && z.h > .05) {
+    zones[drawingZone] = z;
+    try { localStorage.setItem('qplus-zones', JSON.stringify(zones)); } catch (err) {}
+    log(`Road ${drawingZone} box saved`);
+  }
+  drawingZone = null; dragStart = null; stage.classList.remove('drawing'); history = [];
+});
+
+// ---------- link to ESP32 ----------
+function send(msg) {
+  if (!link) return;
+  sendChain = sendChain.then(() => link && link.write(msg + '\n')).then(() => log('→ ' + msg)).catch(e => log('send failed: ' + e.message));
+}
+function linked(l) {
+  link = l;
+  pill('pLink', l ? `ESP32: ${l.type}` : 'ESP32: not connected', !!l);
+  if (l) { lastCountMsg = ''; if (green) send(green); }
+}
+function onEspLine(s) {
+  s = s.trim(); if (!s) return;
+  log('ESP32: ' + s);
+}
+
+$('bBle').onclick = async () => {
+  if (!navigator.bluetooth) { alert('Bluetooth not supported here. Use Chrome on Android, Windows or Mac (iPhone/iPad not supported).'); return; }
+  try {
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'QPLUS' }], optionalServices: [NUS] });
+    log('Connecting to ' + dev.name + '…');
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(NUS);
+    const rx = await svc.getCharacteristic(NUS_RX);
+    try {
+      const tx = await svc.getCharacteristic(NUS_TX);
+      await tx.startNotifications();
+      const dec = new TextDecoder();
+      tx.addEventListener('characteristicvaluechanged', ev => onEspLine(dec.decode(ev.target.value)));
+    } catch (e) {}
+    const enc = new TextEncoder();
+    dev.addEventListener('gattserverdisconnected', () => { log('Bluetooth disconnected'); linked(null); });
+    linked({ type: 'Bluetooth', write: s => rx.writeValueWithoutResponse ? rx.writeValueWithoutResponse(enc.encode(s)) : rx.writeValue(enc.encode(s)) });
+    log('Bluetooth connected');
+  } catch (e) { log('Bluetooth: ' + e.message); }
+};
+
+$('bUsb').onclick = async () => {
+  if (!navigator.serial) { alert('USB serial not supported here. Use Chrome or Edge on a laptop.'); return; }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (e) {}
+    const writer = port.writable.getWriter(), enc = new TextEncoder();
+    log('USB connected, waiting for ESP32 to start…');
+    readSerial(port);
+    await new Promise(r => setTimeout(r, 1500));
+    linked({ type: 'USB', write: s => writer.write(enc.encode(s)) });
+    port.addEventListener('disconnect', () => { log('USB disconnected'); linked(null); });
+  } catch (e) { log('USB: ' + e.message); }
+};
+
+async function readSerial(port) {
+  const dec = new TextDecoder(); let buf = '';
+  try {
+    const reader = port.readable.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value);
+      let i; while ((i = buf.indexOf('\n')) >= 0) { onEspLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+    }
+  } catch (e) { log('USB read stopped'); linked(null); }
+}
+
+// ---------- slider labels ----------
+$('conf').oninput = () => $('confV').textContent = $('conf').value + '%';
+$('maxg').oninput = () => $('maxgV').textContent = $('maxg').value + ' s';
+</script>
+</body>
+</html>
