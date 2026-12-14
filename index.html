@@ -96,7 +96,8 @@ select{font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px soli
         <span class="sub">✅ AI model connected</span>
         <button id="bChange" style="padding:4px 10px;font-size:12px">Change key</button>
       </div>
-      <div class="row" style="margin-top:8px"><label for="gint">AI scan every</label><input type="range" id="gint" min="3" max="15" value="5"><span id="gintV" class="sub">5 s</span></div>
+      <div class="row" style="margin-top:8px"><label><input type="checkbox" id="smart" checked> Scan only when toys move (saves the free limit)</label></div>
+      <div class="row" style="margin-top:8px"><label for="gint">Min gap</label><input type="range" id="gint" min="3" max="15" value="5"><span id="gintV" class="sub">5 s</span><button id="bScan">Scan now</button></div>
       <p class="hint" id="aiSays">Paste the AI access key once. It is saved on this device and used automatically next time.</p>
     </div>
 
@@ -168,7 +169,24 @@ const video = $('video'), cv = $('overlay'), ctx = cv.getContext('2d'), stage = 
 // ---------- settings ----------
 const CAR_CLASSES = ['car', 'motorcycle'];
 const VAN_CLASSES = ['truck', 'bus'];
-const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash',
+  'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-4-hydrogen'];
+let exhausted = {};                                  // model -> time its daily free limit resets
+try { exhausted = JSON.parse(localStorage.getItem('qplus-exhausted') || '{}'); } catch (e) {}
+let sceneDirty = true, lastMotion = 0, lastScan = 0, forceScan = false, prevSmall = null;
+const small = document.createElement('canvas'); small.width = 48; small.height = 36;
+function scansToday(add) {
+  const d = new Date().toDateString();
+  let o = {}; try { o = JSON.parse(localStorage.getItem('qplus-scans') || '{}'); } catch (e) {}
+  if (o.d !== d) o = { d, n: 0 };
+  if (add) { o.n++; try { localStorage.setItem('qplus-scans', JSON.stringify(o)); } catch (e) {} }
+  return o.n;
+}
+function parseRetry(txt) {
+  const m = txt.match(/retry in ([0-9hms.]+)/i); if (!m) return 0;
+  const h = +(m[1].match(/(\d+)h/) || [0, 0])[1], mi = +(m[1].match(/(\d+)m(?!s)/) || [0, 0])[1], se = +(m[1].match(/([\d.]+)s/) || [0, 0])[1];
+  return ((h * 60 + mi) * 60 + se) * 1000;
+}
 const GEMINI_PROMPT = 'This is a top-down camera photo of a small toy road junction. Find every toy vehicle in the picture. ' +
   'Type "van" = van, minibus, bus, lorry, truck. Type "car" = car, jeep, tuk-tuk, three-wheeler, motorbike. ' +
   'Ignore hands, people and anything that is not a vehicle. For each vehicle give box_2d as [ymin, xmin, ymax, xmax] normalised to 0-1000. ' +
@@ -237,7 +255,23 @@ $('bCam').onclick = startCamera;
 $('bFlip').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera(); };
 
 // ---------- detection loop ----------
+function checkMotion() {
+  if (!(video.readyState >= 2 && video.videoWidth)) return;
+  const g = small.getContext('2d', { willReadFrequently: true });
+  g.drawImage(video, 0, 0, 48, 36);
+  const d = g.getImageData(0, 0, 48, 36).data;
+  const cur = new Uint8Array(48 * 36);
+  for (let i = 0; i < cur.length; i++) cur[i] = (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
+  if (prevSmall) {
+    let diff = 0;
+    for (let i = 0; i < cur.length; i++) diff += Math.abs(cur[i] - prevSmall[i]);
+    if (diff / cur.length > 6) { sceneDirty = true; lastMotion = Date.now(); }
+  }
+  prevSmall = cur;
+}
+
 async function tick() {
+  try { checkMotion(); } catch (e) {}
   try {
     if (geminiActive()) {
       draw([]);
@@ -390,6 +424,7 @@ async function askGemini(key) {
   const list = geminiModel ? [geminiModel, ...GEMINI_MODELS.filter(m => m !== geminiModel)] : GEMINI_MODELS;
   let lastErr = 'no model worked';
   for (const m of list) {
+    if ((exhausted[m] || 0) > Date.now()) { lastErr = 'daily'; continue; }
     const call = async think => {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 30000);
@@ -405,7 +440,14 @@ async function askGemini(key) {
     let [res, txt] = await call(!noThinkCfg);
     if (res.status === 400 && /thinking/i.test(txt) && !noThinkCfg) { noThinkCfg = true; [res, txt] = await call(false); }
     if (res.status === 404 || (res.status === 429 && /limit: 0/.test(txt)) || (res.status === 400 && /not (found|supported)/i.test(txt))) {
-      lastErr = 'AI model not available for this key'; continue;
+      if (lastErr !== 'daily') lastErr = 'AI model not available for this key'; continue;
+    }
+    if (res.status === 429 && /per ?day|PerDay/i.test(txt)) {          // this model's free daily limit is used up
+      exhausted[m] = Date.now() + (parseRetry(txt) || 6 * 3600e3);
+      try { localStorage.setItem('qplus-exhausted', JSON.stringify(exhausted)); } catch (e) {}
+      log('AI: free limit used on one model, switching to the next');
+      if (geminiModel === m) geminiModel = null;
+      lastErr = 'daily'; continue;
     }
     if (!res.ok) {
       const msg = (() => { try { return JSON.parse(txt).error.message; } catch (e) { return txt.slice(0, 120); } })();
@@ -434,13 +476,22 @@ async function askGemini(key) {
       if (names.length) { GEMINI_MODELS.push(...names); log('AI: model list updated'); return askGemini(key); }
     } catch (e) {}
   }
+  if (lastErr === 'daily') {
+    const next = Math.min(...Object.values(exhausted).filter(t => t > Date.now()));
+    const err = new Error(`Free AI limit for today is used up. Basic AI is counting. Smart AI comes back in about ${Math.max(1, Math.round((next - Date.now()) / 3600e3))} h.`);
+    err.status = 429; err.until = next; throw err;
+  }
   throw new Error(lastErr);
 }
 
 async function geminiLoop() {
-  let wait = $('gint').value * 1000;
+  let wait = 700;
   const key = getKey();
-  if (mode() === 'gemini' && key && video.readyState >= 2 && video.videoWidth && !geminiBusy) {
+  const now = Date.now();
+  const gapOk = now - lastScan >= $('gint').value * 1000;
+  const wantScan = forceScan || !$('smart').checked || (sceneDirty && now - lastMotion > 1500) || now - lastScan > 120000;
+  if (mode() === 'gemini' && key && video.readyState >= 2 && video.videoWidth && !geminiBusy && now >= geminiFailUntil && gapOk && wantScan) {
+    forceScan = false; sceneDirty = false; lastScan = now;
     geminiBusy = true;
     const t0 = performance.now();
     if (!geminiBoxes.length) pill('pAI', 'AI Vision: scanning…', true);
@@ -456,14 +507,13 @@ async function geminiLoop() {
       applyCounts(c);
       const ms = Math.round(performance.now() - t0);
       pill('pAI', `AI Vision: ${ms} ms`, true);
-      $('aiSays').textContent = `AI sees → Road A: ${c.A.car} car, ${c.A.van} van  ·  Road B: ${c.B.car} car, ${c.B.van} van`;
+      $('aiSays').textContent = `AI sees → Road A: ${c.A.car} car, ${c.A.van} van  ·  Road B: ${c.B.car} car, ${c.B.van} van   (AI scans today: ${scansToday(true)})`;
     } catch (e) {
       const rate = e.status === 429;
-      geminiFailUntil = Date.now() + (rate ? 60000 : 20000);
-      if (rate) wait = Math.max(wait, 15000);
-      geminiBoxes = []; history = [];
-      pill('pAI', rate ? 'AI Vision: busy, using basic AI' : 'AI Vision: error, using basic AI');
-      $('aiSays').textContent = 'AI Vision problem: ' + e.message + ' (basic AI is counting for now)';
+      geminiFailUntil = e.until ? Math.min(e.until, Date.now() + 30 * 60000) : Date.now() + (rate ? 60000 : 20000);
+      geminiBoxes = []; history = []; sceneDirty = true;
+      pill('pAI', e.until ? 'AI Vision: daily limit, basic AI on' : rate ? 'AI Vision: busy, using basic AI' : 'AI Vision: error, using basic AI');
+      $('aiSays').textContent = e.until ? e.message : 'AI Vision problem: ' + e.message.slice(0, 160) + ' (basic AI is counting for now)';
       log('AI Vision: ' + e.message);
     }
     geminiBusy = false;
@@ -498,6 +548,7 @@ $('gkey').addEventListener('paste', () => setTimeout(saveKey, 0));
 $('bChange').onclick = () => { $('gkey').value = ''; saveKey(); $('gkey').focus(); };
 showKeyState();
 $('gint').oninput = () => $('gintV').textContent = $('gint').value + ' s';
+$('bScan').onclick = () => { forceScan = true; geminiFailUntil = 0; };
 document.querySelectorAll('input[name=mode]').forEach(r => r.onchange = () => { history = []; geminiBoxes = []; geminiFailUntil = 0; });
 
 // ---------- drawing ----------
