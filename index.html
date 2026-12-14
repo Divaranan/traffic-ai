@@ -104,12 +104,12 @@ select{font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px soli
     <div class="card">
       <h3>Teach the AI your toys</h3>
       <div class="row">
-        <button id="tCar" class="a">📷 Add CAR</button>
-        <button id="tVan" class="b">📷 Add VAN</button>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <label class="btnlike">⬆ Upload photos<input type="file" id="tFile" accept="image/*" multiple hidden></label>
-        <select id="tKind"><option value="car">as CAR</option><option value="van">as VAN</option></select>
+        <select id="tToy">
+          <option>Car 1</option><option>Car 2</option><option>Van 1</option><option>Van 2</option><option>Van 3</option>
+          <option>Car 3</option><option>Van 4</option>
+        </select>
+        <button id="tAdd" class="primary">📷 Add photo</button>
+        <label class="btnlike">⬆ Upload<input type="file" id="tFile" accept="image/*" multiple hidden></label>
       </div>
       <div id="refs" class="refs"></div>
       <div class="row" style="margin-top:10px">
@@ -117,7 +117,7 @@ select{font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px soli
         <button id="bForget" style="font-size:12px;padding:6px 10px">Forget learned</button>
       </div>
       <p class="hint" id="learnHint">Offline learning: take an "empty road" photo once (no toys on the road). Every Smart AI scan also teaches the offline AI.</p>
-      <p class="hint" id="tHint">Put ONE toy in the white square in the middle of the camera, then press Add CAR or Add VAN. Do it for every toy (1–2 photos each).</p>
+      <p class="hint" id="tHint">Choose the toy (Car 1, Van 1 …), put ONLY that toy in the white square in the middle of the camera, press Add photo. Do it for every toy (1–2 photos each).</p>
     </div>
 
     <div class="card">
@@ -193,12 +193,17 @@ function parseRetry(txt) {
   const h = +(m[1].match(/(\d+)h/) || [0, 0])[1], mi = +(m[1].match(/(\d+)m(?!s)/) || [0, 0])[1], se = +(m[1].match(/([\d.]+)s/) || [0, 0])[1];
   return ((h * 60 + mi) * 60 + se) * 1000;
 }
+const ROAD_PROMPT = 'Photo 1 is a close-up of ROAD A and photo 2 is a close-up of ROAD B of a small toy road junction, seen from above. ' +
+  'Find every toy vehicle in each photo. Type "van" = van, minibus, bus, lorry, truck. Type "car" = car, jeep, tuk-tuk, three-wheeler, motorbike. ' +
+  'Ignore hands, people and anything that is not a vehicle. Give box_2d as [ymin, xmin, ymax, xmax] normalised to 0-1000 inside THAT photo. ' +
+  'If a toy shows up in both photos, report it only in the photo that shows most of it. ' +
+  'Reply only with JSON like {"A":[{"toy":"Van 1","type":"van","box_2d":[100,200,300,400]}],"B":[]} – use [] for a road with no vehicles.';
 const GEMINI_PROMPT = 'This is a top-down camera photo of a small toy road junction. Find every toy vehicle in the picture. ' +
   'Type "van" = van, minibus, bus, lorry, truck. Type "car" = car, jeep, tuk-tuk, three-wheeler, motorbike. ' +
   'Ignore hands, people and anything that is not a vehicle. For each vehicle give box_2d as [ymin, xmin, ymax, xmax] normalised to 0-1000. ' +
   'Reply only with JSON like {"vehicles":[{"type":"car","box_2d":[100,200,300,400]}]}. Reply {"vehicles":[]} if there are none.';
 const snap = document.createElement('canvas');
-let refs = [], guideUntil = 0;
+let refs = [], guideUntil = 0, pendingWant = null;
 const BG_W = 160, BG_H = 120;
 let learned = [], bgPixels = null, embModel = null, embCache = new Map(), offBoxes = [], offBusy = false;
 try { refs = JSON.parse(localStorage.getItem('qplus-refs') || '[]'); } catch (e) { refs = []; }
@@ -343,7 +348,10 @@ function applyCounts(c) {
     if (held >= MIN_HOLD && oth > cur) { want = other; why = `Road ${other} has more vehicles (${oth} vs ${cur}).`; }
     else if (oth > 0 && held >= maxGreen) { want = other; why = `Road ${other} waited ${Math.round(held / 1000)} s, its turn.`; }
   }
-  if (want && want !== green) { setGreen(want); $('why').textContent = why; log('AI: ' + why); }
+  if (want && want !== green) {
+    if (pendingWant === want) { pendingWant = null; setGreen(want); $('why').textContent = why; log('AI: ' + why); }
+    else { pendingWant = want; forceScan = true; $('why').textContent = `Checking again – Road ${want} looks busier…`; }
+  } else pendingWant = null;
 }
 
 function setGreen(r) {
@@ -356,7 +364,7 @@ $('gA').onclick = () => { $('auto').checked = false; setGreen('A'); $('why').tex
 $('gB').onclick = () => { $('auto').checked = false; setGreen('B'); $('why').textContent = 'Manual: Road B'; };
 
 // ---------- teach the AI (reference photos of the real toys) ----------
-const TEACH_DEFAULT = 'Put ONE toy in the white square in the middle of the camera, then press Add CAR or Add VAN. Do it for every toy (1–2 photos each).';
+const TEACH_DEFAULT = 'Choose the toy (Car 1, Van 1 …), put ONLY that toy in the white square in the middle of the camera, press Add photo. Do it for every toy (1–2 photos each).';
 function saveRefs() {
   setTimeout(() => { try { updateLearnHint(); } catch (e) {} }, 0);
   try { localStorage.setItem('qplus-refs', JSON.stringify(refs)); } catch (e) { log('Too many photos to keep – remove some'); }
@@ -367,19 +375,23 @@ function renderRefs() {
   refs.forEach((r, i) => {
     const d = document.createElement('div');
     d.className = 'ref'; d.style.borderColor = r.kind === 'van' ? '#f59e0b' : '#3b82f6';
-    d.innerHTML = `<img alt="${r.kind}" src="data:image/jpeg;base64,${r.data}"><span>${r.kind.toUpperCase()}</span><button aria-label="Remove photo">✕</button>`;
+    d.innerHTML = `<img alt="${toyName(r)}" src="data:image/jpeg;base64,${r.data}"><span>${toyName(r).toUpperCase()}</span><button aria-label="Remove photo">✕</button>`;
     d.querySelector('button').onclick = () => { refs.splice(i, 1); saveRefs(); };
     box.appendChild(d);
   });
-  const nc = refs.filter(r => r.kind === 'car').length, nv = refs.length - nc;
-  $('tHint').textContent = refs.length ? `AI taught with ${nc} car + ${nv} van photo${refs.length > 1 ? 's' : ''}. Add another angle if it still mixes them up.` : TEACH_DEFAULT;
+  const toys = [...new Set(refs.map(toyName))];
+  const nc = toys.filter(t => /^car/i.test(t)).length, nv = toys.length - nc;
+  $('tHint').textContent = refs.length ? `AI knows ${toys.length} toy${toys.length > 1 ? 's' : ''} (${nc} car, ${nv} van) from ${refs.length} photo${refs.length > 1 ? 's' : ''}: ${toys.join(', ')}.` : TEACH_DEFAULT;
 }
+function toyName(e) { return e.id || (e.kind === 'van' ? 'Van' : 'Car'); }
+function kindOf(id) { return /^van/i.test(id) ? 'van' : 'car'; }
 function cropToRef(src, sx, sy, sw, sh) {
   const c = document.createElement('canvas'); c.width = c.height = 256;
   c.getContext('2d').drawImage(src, sx, sy, sw, sh, 0, 0, 256, 256);
   return c.toDataURL('image/jpeg', 0.8).split(',')[1];
 }
-function addFromCamera(kind) {
+function addFromCamera(id) {
+  const kind = kindOf(id);
   if (!video.videoWidth) { alert('Press "Start camera" first.'); guideUntil = Date.now() + 5000; return; }
   const vw = video.videoWidth, vh = video.videoHeight, side = Math.min(vw, vh) * 0.6;
   let tight = null;
@@ -393,29 +405,28 @@ function addFromCamera(kind) {
     const pw = (tight.x1 - tight.x0) * 0.1, ph = (tight.y1 - tight.y0) * 0.1;
     const sx = Math.max(0, (tight.x0 - pw) * vw), sy = Math.max(0, (tight.y0 - ph) * vh);
     const sw = Math.min(vw, (tight.x1 + pw) * vw) - sx, sh = Math.min(vh, (tight.y1 + ph) * vh) - sy;
-    refs.push({ kind, size: (tight.x1 - tight.x0) * (tight.y1 - tight.y0), data: cropCanvas(video, sx, sy, sw, sh, 256).toDataURL('image/jpeg', 0.8).split(',')[1] });
+    refs.push({ kind, id, size: (tight.x1 - tight.x0) * (tight.y1 - tight.y0), data: cropCanvas(video, sx, sy, sw, sh, 256).toDataURL('image/jpeg', 0.8).split(',')[1] });
   } else {
-    refs.push({ kind, data: cropToRef(video, (vw - side) / 2, (vh - side) / 2, side, side) });
+    refs.push({ kind, id, data: cropToRef(video, (vw - side) / 2, (vh - side) / 2, side, side) });
   }
-  if (refs.length > 12) refs.shift();
+  if (refs.length > 14) refs.shift();
   guideUntil = Date.now() + 3000;
-  saveRefs(); log(`Taught AI a new ${kind.toUpperCase()} photo`);
+  saveRefs(); log(`Taught AI a photo of ${id}`);
 }
-$('tCar').onclick = () => addFromCamera('car');
-$('tVan').onclick = () => addFromCamera('van');
+$('tAdd').onclick = () => addFromCamera($('tToy').value);
 $('tFile').onchange = e => {
-  const kind = $('tKind').value;
+  const id = $('tToy').value, kind = kindOf(id);
   for (const f of e.target.files) {
     const img = new Image();
     img.onload = () => {
       const side = Math.min(img.width, img.height);
-      refs.push({ kind, data: cropToRef(img, (img.width - side) / 2, (img.height - side) / 2, side, side) });
-      if (refs.length > 12) refs.shift();
+      refs.push({ kind, id, data: cropToRef(img, (img.width - side) / 2, (img.height - side) / 2, side, side) });
+      if (refs.length > 14) refs.shift();
       saveRefs(); URL.revokeObjectURL(img.src);
     };
     img.src = URL.createObjectURL(f);
   }
-  log(`Taught AI ${e.target.files.length} ${kind.toUpperCase()} photo(s)`);
+  log(`Taught AI ${e.target.files.length} photo(s) of ${id}`);
   e.target.value = '';
 };
 renderRefs();
@@ -464,7 +475,7 @@ function learnFromScan(boxes) {                     // keep what Smart AI found 
     const x0 = Math.max(0, (b.x0 - pw) * W), y0 = Math.max(0, (b.y0 - ph) * H);
     const x1 = Math.min(W, (b.x1 + pw) * W), y1 = Math.min(H, (b.y1 + ph) * H);
     if (x1 - x0 < 8 || y1 - y0 < 8) continue;
-    learned.push({ kind: b.kind, size: (b.x1 - b.x0) * (b.y1 - b.y0), data: cropCanvas(snap, x0, y0, x1 - x0, y1 - y0).toDataURL('image/jpeg', 0.8).split(',')[1] });
+    learned.push({ kind: b.kind, id: b.id || undefined, size: (b.x1 - b.x0) * (b.y1 - b.y0), data: cropCanvas(snap, x0, y0, x1 - x0, y1 - y0).toDataURL('image/jpeg', 0.8).split(',')[1] });
   }
   for (const k of ['car', 'van']) {                  // keep the newest 30 of each kind
     const mine = learned.filter(e => e.kind === k);
@@ -480,11 +491,21 @@ function embedSync(source) {
     return Float32Array.from(v, x => x / n);
   });
 }
-async function embExample(e) {
-  if (embCache.has(e.data)) return embCache.get(e.data);
+async function embExample(e) {                      // returns several vectors: the photo turned 4 ways (+ mirrored) for taught toys
+  const key = e.data + (e.id || e.fixed ? '#aug' : '');
+  if (embCache.has(key)) return embCache.get(key);
   const img = new Image(); img.src = 'data:image/jpeg;base64,' + e.data; await img.decode();
-  const v = embedSync(cropCanvas(img, 0, 0, img.width, img.height));
-  embCache.set(e.data, v); return v;
+  const base = cropCanvas(img, 0, 0, img.width, img.height);
+  const vs = [embedSync(base)];
+  if (e.id || e.fixed) {
+    for (const [rot, flip] of [[90, false], [180, false], [270, false], [0, true]]) {
+      const c = document.createElement('canvas'); c.width = c.height = base.width;
+      const g = c.getContext('2d'); g.translate(c.width / 2, c.height / 2); g.rotate(rot * Math.PI / 180); if (flip) g.scale(-1, 1);
+      g.drawImage(base, -base.width / 2, -base.height / 2);
+      vs.push(embedSync(c));
+    }
+  }
+  embCache.set(key, vs); return vs;
 }
 function findBlobs() {                               // things on the road that are not in the empty-road photo
   bgCtx.drawImage(video, 0, 0, BG_W, BG_H);
@@ -520,6 +541,7 @@ async function offlineSmart() {
   if (!blobs) return;                                 // keep last result while a hand is in the way
   const ex = examples(), exV = [];
   for (const e of ex) exV.push(await embExample(e));
+  const groups = [...new Set(ex.map(toyName))];
   const med = k => { const a = ex.filter(e => e.kind === k && e.size).map(e => e.size).sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; };
   const sizeMed = { car: med('car'), van: med('van') };
   const vw = video.videoWidth, vh = video.videoHeight, found = [];
@@ -528,12 +550,31 @@ async function offlineSmart() {
     const sx = Math.max(0, (b.x0 - pw) * vw), sy = Math.max(0, (b.y0 - ph) * vh);
     const sw = Math.min(vw, (b.x1 + pw) * vw) - sx, sh = Math.min(vh, (b.y1 + ph) * vh) - sy;
     const v = embedSync(cropCanvas(video, sx, sy, sw, sh));
-    const sims = exV.map((e, i) => { let d = 0; for (let k = 0; k < e.length; k++) d += e[k] * v[k]; return { d, kind: ex[i].kind }; }).sort((a, b) => b.d - a.d);
-    const best = k => { const a = sims.filter(t => t.kind === k).slice(0, 2); return a.length ? a.reduce((x, t) => x + t.d, 0) / a.length : -1; };
+    const sims = exV.map((vs, i) => {
+      let best = -1;
+      for (const e of vs) { let d = 0; for (let k = 0; k < e.length; k++) d += e[k] * v[k]; if (d > best) best = d; }
+      return { d: best, toy: toyName(ex[i]) };
+    }).sort((a, b) => b.d - a.d);
     const size = (b.x1 - b.x0) * (b.y1 - b.y0);
     const sizeFit = k => sizeMed[k] ? -Math.abs(Math.log(size / sizeMed[k])) * 0.06 : 0;   // vans are usually bigger toys
-    const sc = { car: best('car') + sizeFit('car'), van: best('van') + sizeFit('van') };
-    found.push({ ...b, kind: sc.van > sc.car ? 'van' : 'car', sure: Math.round(Math.max(sc.car, sc.van) * 100) });
+    const score = {};
+    for (const g of groups) { const a = sims.filter(t => t.toy === g).slice(0, 2); score[g] = a.reduce((x, t) => x + t.d, 0) / a.length + sizeFit(kindOf(g)); }
+    found.push({ ...b, score });
+  }
+  // give every blob a toy; a numbered toy (Car 1, Van 2 …) can only be used once
+  const pairs = [];
+  found.forEach((f, i) => groups.forEach(g => pairs.push({ i, g, s: f.score[g] })));
+  pairs.sort((a, b) => b.s - a.s);
+  const usedToy = new Set();
+  for (const p of pairs) {
+    const f = found[p.i];
+    if (f.id !== undefined) continue;
+    if (/\d/.test(p.g) && usedToy.has(p.g)) continue;
+    f.id = /\d/.test(p.g) ? p.g : null; f.kind = kindOf(p.g); f.sure = Math.round(p.s * 100); usedToy.add(p.g);
+  }
+  for (const f of found) if (f.id === undefined) {          // more toys on the road than were taught
+    const bestG = groups.slice().sort((a, b) => f.score[b] - f.score[a])[0];
+    f.id = null; f.kind = kindOf(bestG);
   }
   const raw = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
   for (const b of found) {
@@ -549,21 +590,38 @@ async function offlineSmart() {
 updateLearnHint();
 
 // ---------- Gemini ----------
-function buildParts(live) {
+function buildParts(crops) {
   const parts = [];
   const allRefs = refs.concat(learned.filter(e => e.fixed).slice(-4));
+  const toys = [...new Set(refs.filter(r => r.id).map(r => r.id))];
   if (allRefs.length) {
-    parts.push({ text: 'Reference photos of the exact toy vehicles used on this junction. Each one is labelled CAR or VAN:' });
+    parts.push({ text: 'Reference photos of the exact toy vehicles used on this junction. Each one is labelled with its name and type:' });
     allRefs.forEach((r, i) => {
-      parts.push({ text: `Reference ${i + 1}: ${r.kind.toUpperCase()}` });
+      parts.push({ text: `Reference ${i + 1}: ${toyName(r)} (${r.kind.toUpperCase()})` });
       parts.push({ inline_data: { mime_type: 'image/jpeg', data: r.data } });
     });
-    parts.push({ text: 'Live camera photo:' });
   }
-  parts.push({ inline_data: { mime_type: 'image/jpeg', data: live } });
-  parts.push({ text: GEMINI_PROMPT + (allRefs.length ?
-    ' Use the reference photos: compare each vehicle with BOTH the CAR and the VAN references and pick the one with the same shape, size and colour, even if it looks different from a real car or van. Vans are usually longer and taller than the cars. The photo can contain cars and vans at the same time – decide each vehicle separately. Report only vehicles that match a reference toy.' : '') });
+  crops.forEach((c, i) => {
+    parts.push({ text: `Photo ${i + 1}: close-up of ROAD ${c.r}` });
+    parts.push({ inline_data: { mime_type: 'image/jpeg', data: c.data } });
+  });
+  let rules = '';
+  if (allRefs.length) rules += ' Use the reference photos: compare each vehicle with every reference and pick the toy with the same shape, size and colour, even if it looks different from a real car or van. ' +
+    'The toy can be turned in any direction. Vans are usually longer and taller than the cars. A road can have cars and vans at the same time – decide each vehicle separately. Report only vehicles that match a reference toy.';
+  if (toys.length) rules += ` The only toys that exist are: ${toys.join(', ')}. Each of them can appear at most once in total across both photos. Put its name in "toy".`;
+  parts.push({ text: ROAD_PROMPT + rules });
   return parts;
+}
+function roadCrops() {                                // close-up of each road box so the toys look bigger
+  const vw = video.videoWidth, vh = video.videoHeight;
+  return ['A', 'B'].map(r => {
+    const z = zones[r], pad = 0.03;
+    const x0 = Math.max(0, z.x - pad), y0 = Math.max(0, z.y - pad), x1 = Math.min(1, z.x + z.w + pad), y1 = Math.min(1, z.y + z.h + pad);
+    const sw = (x1 - x0) * vw, sh = (y1 - y0) * vh, k = Math.min(3, 768 / Math.max(sw, sh));
+    const c = document.createElement('canvas'); c.width = Math.round(sw * k); c.height = Math.round(sh * k);
+    c.getContext('2d').drawImage(video, x0 * vw, y0 * vh, sw, sh, 0, 0, c.width, c.height);
+    return { r, x0, y0, x1, y1, data: c.toDataURL('image/jpeg', 0.8).split(',')[1] };
+  });
 }
 
 async function askGemini(key) {
@@ -571,9 +629,9 @@ async function askGemini(key) {
   const w = 768, h = Math.round(768 * vh / vw);
   snap.width = w; snap.height = h;
   snap.getContext('2d').drawImage(video, 0, 0, w, h);
-  const data = snap.toDataURL('image/jpeg', 0.75).split(',')[1];
+  const crops = roadCrops();
   const makeBody = think => JSON.stringify({
-    contents: [{ parts: buildParts(data) }],
+    contents: [{ parts: buildParts(crops) }],
     generationConfig: Object.assign({ responseMimeType: 'application/json', temperature: 0 },
       think ? { thinkingConfig: { thinkingLevel: 'low' } } : {})
   });
@@ -614,10 +672,19 @@ async function askGemini(key) {
     let out = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
     out = out.replace(/^```(json)?/i, '').replace(/```$/, '').trim();
     const parsed = JSON.parse(out);
-    return (parsed.vehicles || []).filter(v => Array.isArray(v.box_2d) && v.box_2d.length === 4).map(v => {
-      const [y0, x0, y1, x1] = v.box_2d.map(Number);
-      return { kind: /van|bus|lorry|truck/i.test(v.type || '') ? 'van' : 'car', x0: x0 / 1000, y0: y0 / 1000, x1: x1 / 1000, y1: y1 / 1000 };
-    });
+    const known = new Set(refs.filter(r => r.id).map(r => r.id.toLowerCase())), used = new Set(), result = [];
+    for (const c of crops) {
+      for (const v of (parsed[c.r] || [])) {
+        if (!Array.isArray(v.box_2d) || v.box_2d.length !== 4) continue;
+        const [y0, x0, y1, x1] = v.box_2d.map(n => Number(n) / 1000);
+        let id = typeof v.toy === 'string' && known.has(v.toy.trim().toLowerCase()) ? refs.find(r => r.id && r.id.toLowerCase() === v.toy.trim().toLowerCase()).id : null;
+        if (id && used.has(id)) id = null; else if (id) used.add(id);
+        const kind = id ? kindOf(id) : (/van|bus|lorry|truck/i.test(v.type || '') ? 'van' : 'car');
+        const W = c.x1 - c.x0, H = c.y1 - c.y0;
+        result.push({ kind, id, road: c.r, x0: c.x0 + x0 * W, y0: c.y0 + y0 * H, x1: c.x0 + x1 * W, y1: c.y0 + y1 * H });
+      }
+    }
+    return result;
   }
   if (!discovered) {                                  // ask Google which models this key can use
     discovered = true;
@@ -657,8 +724,7 @@ async function geminiLoop() {
       try { learnFromScan(boxes); } catch (e) {}
       const c = { A: { car: 0, van: 0 }, B: { car: 0, van: 0 } };
       for (const b of boxes) {
-        const nx = (b.x0 + b.x1) / 2, ny = (b.y0 + b.y1) / 2;
-        b.road = inZone(zones.A, nx, ny) ? 'A' : inZone(zones.B, nx, ny) ? 'B' : null;
+        if (!b.road) { const nx = (b.x0 + b.x1) / 2, ny = (b.y0 + b.y1) / 2; b.road = inZone(zones.A, nx, ny) ? 'A' : inZone(zones.B, nx, ny) ? 'B' : null; }
         if (b.road) c[b.road][b.kind]++;
       }
       applyCounts(c);
@@ -733,7 +799,7 @@ function draw(preds) {
       const x = b.x0 * vw, y = b.y0 * vh, w = (b.x1 - b.x0) * vw, h = (b.y1 - b.y0) * vh;
       const col = b.road === 'A' ? '#3b82f6' : b.road === 'B' ? '#f59e0b' : '#9ca3af';
       ctx.strokeStyle = col; ctx.lineWidth = lw * 1.3; ctx.strokeRect(x, y, w, h);
-      const label = `${b.kind.toUpperCase()} · AI`;
+      const label = `${(b.id || b.kind).toUpperCase()} · AI`;
       const tw = ctx.measureText(label).width + 8;
       ctx.fillStyle = col; ctx.fillRect(x, Math.max(0, y - fs - 6), tw, fs + 6);
       ctx.fillStyle = '#000'; ctx.fillText(label, x + 4, Math.max(fs, y - 6));
@@ -744,7 +810,7 @@ function draw(preds) {
       const x = b.x0 * vw, y = b.y0 * vh, w = (b.x1 - b.x0) * vw, h = (b.y1 - b.y0) * vh;
       const col = b.road === 'A' ? '#3b82f6' : b.road === 'B' ? '#f59e0b' : '#9ca3af';
       ctx.strokeStyle = col; ctx.lineWidth = lw * 1.3; ctx.setLineDash([lw * 2, lw * 2]); ctx.strokeRect(x, y, w, h); ctx.setLineDash([]);
-      const label = `${b.kind.toUpperCase()} · learned`;
+      const label = `${(b.id || b.kind).toUpperCase()} · learned`;
       const tw = ctx.measureText(label).width + 8;
       ctx.fillStyle = col; ctx.fillRect(x, Math.max(0, y - fs - 6), tw, fs + 6);
       ctx.fillStyle = '#000'; ctx.fillText(label, x + 4, Math.max(fs, y - 6));
@@ -795,7 +861,7 @@ function fixBoxAt(pt) {                               // tap a wrong CAR/VAN box
   const list = geminiActive() ? geminiBoxes : offlineReady() ? offBoxes : [];
   const b = list.find(b => pt.x >= b.x0 && pt.x <= b.x1 && pt.y >= b.y0 && pt.y <= b.y1);
   if (!b || !video.videoWidth) return;
-  b.kind = b.kind === 'car' ? 'van' : 'car';
+  b.kind = b.kind === 'car' ? 'van' : 'car'; b.id = null;
   const vw = video.videoWidth, vh = video.videoHeight;
   const sx = Math.max(0, b.x0 * vw), sy = Math.max(0, b.y0 * vh), sw = Math.min(vw, b.x1 * vw) - sx, sh = Math.min(vh, b.y1 * vh) - sy;
   learned.push({ kind: b.kind, fixed: true, size: (b.x1 - b.x0) * (b.y1 - b.y0), data: cropCanvas(video, sx, sy, sw, sh).toDataURL('image/jpeg', 0.8).split(',')[1] });
