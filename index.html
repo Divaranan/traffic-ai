@@ -37,6 +37,13 @@ button:disabled{opacity:.45;cursor:default}
 label{font-size:13px;color:var(--mute)}
 input[type=range]{flex:1;min-width:120px}
 #log{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--mute);height:120px;overflow:auto;white-space:pre-wrap;margin:0}
+.refs{display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:6px;margin-top:10px}
+.ref{position:relative;border-radius:8px;overflow:hidden;border:2px solid var(--a)}
+.ref img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
+.ref span{position:absolute;left:0;bottom:0;font-size:11px;font-weight:700;padding:2px 6px;background:rgba(0,0,0,.65)}
+.ref button{position:absolute;top:2px;right:2px;padding:0 6px;font-size:12px;line-height:18px}
+.btnlike{font-size:14px;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:#232836;color:var(--text);cursor:pointer}
+select{font:inherit;font-size:14px;padding:8px;border-radius:8px;border:1px solid var(--line);background:#11141a;color:var(--text)}
 .hint{font-size:12px;color:var(--mute);margin:6px 0 0;line-height:1.5}
 </style>
 </head>
@@ -91,6 +98,20 @@ input[type=range]{flex:1;min-width:120px}
       </div>
       <div class="row" style="margin-top:8px"><label for="gint">AI scan every</label><input type="range" id="gint" min="3" max="15" value="5"><span id="gintV" class="sub">5 s</span></div>
       <p class="hint" id="aiSays">Paste the AI access key once. It is saved on this device and used automatically next time.</p>
+    </div>
+
+    <div class="card">
+      <h3>Teach the AI your toys</h3>
+      <div class="row">
+        <button id="tCar" class="a">📷 Add CAR</button>
+        <button id="tVan" class="b">📷 Add VAN</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label class="btnlike">⬆ Upload photos<input type="file" id="tFile" accept="image/*" multiple hidden></label>
+        <select id="tKind"><option value="car">as CAR</option><option value="van">as VAN</option></select>
+      </div>
+      <div id="refs" class="refs"></div>
+      <p class="hint" id="tHint">Put ONE toy in the white square in the middle of the camera, then press Add CAR or Add VAN. Do it for every toy (1–2 photos each).</p>
     </div>
 
     <div class="card">
@@ -153,7 +174,9 @@ const GEMINI_PROMPT = 'This is a top-down camera photo of a small toy road junct
   'Ignore hands, people and anything that is not a vehicle. For each vehicle give box_2d as [ymin, xmin, ymax, xmax] normalised to 0-1000. ' +
   'Reply only with JSON like {"vehicles":[{"type":"car","box_2d":[100,200,300,400]}]}. Reply {"vehicles":[]} if there are none.';
 const snap = document.createElement('canvas');
-let geminiBoxes = [], geminiFailUntil = 0, geminiBusy = false, discovered = false;
+let refs = [], guideUntil = 0;
+try { refs = JSON.parse(localStorage.getItem('qplus-refs') || '[]'); } catch (e) { refs = []; }
+let geminiBoxes = [], geminiFailUntil = 0, geminiBusy = false, discovered = false, noThinkCfg = false;
 let geminiModel = null;
 try { geminiModel = localStorage.getItem('qplus-gmodel'); } catch (e) {}
 const mode = () => document.querySelector('input[name=mode]:checked').value;
@@ -191,7 +214,7 @@ function log(msg) {
 function pill(id, text, on) { const p = $(id); p.textContent = text; p.classList.toggle('on', !!on); }
 
 // ---------- AI model ----------
-cocoSsd.load({ base: 'lite_mobilenet_v2' }).then(m => {
+(window.cocoSsd ? cocoSsd.load({ base: 'lite_mobilenet_v2' }) : Promise.reject(new Error('offline AI files did not load'))).then(m => {
   model = m; pill('pModel', 'Offline AI: ready', true); log('AI model loaded');
 }).catch(e => { pill('pModel', 'Offline AI: failed'); log('AI model failed to load (internet needed): ' + e.message); });
 
@@ -286,24 +309,101 @@ function setGreen(r) {
 $('gA').onclick = () => { $('auto').checked = false; setGreen('A'); $('why').textContent = 'Manual: Road A'; };
 $('gB').onclick = () => { $('auto').checked = false; setGreen('B'); $('why').textContent = 'Manual: Road B'; };
 
+// ---------- teach the AI (reference photos of the real toys) ----------
+const TEACH_DEFAULT = 'Put ONE toy in the white square in the middle of the camera, then press Add CAR or Add VAN. Do it for every toy (1–2 photos each).';
+function saveRefs() {
+  try { localStorage.setItem('qplus-refs', JSON.stringify(refs)); } catch (e) { log('Too many photos to keep – remove some'); }
+  renderRefs();
+}
+function renderRefs() {
+  const box = $('refs'); box.innerHTML = '';
+  refs.forEach((r, i) => {
+    const d = document.createElement('div');
+    d.className = 'ref'; d.style.borderColor = r.kind === 'van' ? '#f59e0b' : '#3b82f6';
+    d.innerHTML = `<img alt="${r.kind}" src="data:image/jpeg;base64,${r.data}"><span>${r.kind.toUpperCase()}</span><button aria-label="Remove photo">✕</button>`;
+    d.querySelector('button').onclick = () => { refs.splice(i, 1); saveRefs(); };
+    box.appendChild(d);
+  });
+  const nc = refs.filter(r => r.kind === 'car').length, nv = refs.length - nc;
+  $('tHint').textContent = refs.length ? `AI taught with ${nc} car + ${nv} van photo${refs.length > 1 ? 's' : ''}. Add another angle if it still mixes them up.` : TEACH_DEFAULT;
+}
+function cropToRef(src, sx, sy, sw, sh) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  c.getContext('2d').drawImage(src, sx, sy, sw, sh, 0, 0, 256, 256);
+  return c.toDataURL('image/jpeg', 0.8).split(',')[1];
+}
+function addFromCamera(kind) {
+  if (!video.videoWidth) { alert('Press "Start camera" first.'); guideUntil = Date.now() + 5000; return; }
+  const vw = video.videoWidth, vh = video.videoHeight, side = Math.min(vw, vh) * 0.6;
+  refs.push({ kind, data: cropToRef(video, (vw - side) / 2, (vh - side) / 2, side, side) });
+  if (refs.length > 12) refs.shift();
+  guideUntil = Date.now() + 3000;
+  saveRefs(); log(`Taught AI a new ${kind.toUpperCase()} photo`);
+}
+$('tCar').onclick = () => addFromCamera('car');
+$('tVan').onclick = () => addFromCamera('van');
+$('tFile').onchange = e => {
+  const kind = $('tKind').value;
+  for (const f of e.target.files) {
+    const img = new Image();
+    img.onload = () => {
+      const side = Math.min(img.width, img.height);
+      refs.push({ kind, data: cropToRef(img, (img.width - side) / 2, (img.height - side) / 2, side, side) });
+      if (refs.length > 12) refs.shift();
+      saveRefs(); URL.revokeObjectURL(img.src);
+    };
+    img.src = URL.createObjectURL(f);
+  }
+  log(`Taught AI ${e.target.files.length} ${kind.toUpperCase()} photo(s)`);
+  e.target.value = '';
+};
+renderRefs();
+
 // ---------- Gemini ----------
+function buildParts(live) {
+  const parts = [];
+  if (refs.length) {
+    parts.push({ text: 'Reference photos of the exact toy vehicles used on this junction. Each one is labelled CAR or VAN:' });
+    refs.forEach((r, i) => {
+      parts.push({ text: `Reference ${i + 1}: ${r.kind.toUpperCase()}` });
+      parts.push({ inline_data: { mime_type: 'image/jpeg', data: r.data } });
+    });
+    parts.push({ text: 'Live camera photo:' });
+  }
+  parts.push({ inline_data: { mime_type: 'image/jpeg', data: live } });
+  parts.push({ text: GEMINI_PROMPT + (refs.length ?
+    ' Use the reference photos: a vehicle is "car" or "van" according to the reference toy it matches (same shape and colour), even if it looks different from a real car or van. Report only vehicles that match one of the reference toys, each toy at most once.' : '') });
+  return parts;
+}
+
 async function askGemini(key) {
   const vw = video.videoWidth, vh = video.videoHeight;
-  const w = 640, h = Math.round(640 * vh / vw);
+  const w = 768, h = Math.round(768 * vh / vw);
   snap.width = w; snap.height = h;
   snap.getContext('2d').drawImage(video, 0, 0, w, h);
   const data = snap.toDataURL('image/jpeg', 0.75).split(',')[1];
-  const body = JSON.stringify({
-    contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data } }, { text: GEMINI_PROMPT }] }],
-    generationConfig: { responseMimeType: 'application/json', temperature: 0 }
+  const makeBody = think => JSON.stringify({
+    contents: [{ parts: buildParts(data) }],
+    generationConfig: Object.assign({ responseMimeType: 'application/json', temperature: 0 },
+      think ? { thinkingConfig: { thinkingLevel: 'low' } } : {})
   });
   const list = geminiModel ? [geminiModel, ...GEMINI_MODELS.filter(m => m !== geminiModel)] : GEMINI_MODELS;
   let lastErr = 'no model worked';
   for (const m of list) {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body
-    });
-    const txt = await res.text();
+    const call = async think => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 30000);
+      try {
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: makeBody(think), signal: ctrl.signal
+        });
+        return [r, await r.text()];
+      } catch (e) {
+        throw new Error(e.name === 'AbortError' ? 'AI took too long (30 s). Check internet.' : 'No internet / request blocked');
+      } finally { clearTimeout(timer); }
+    };
+    let [res, txt] = await call(!noThinkCfg);
+    if (res.status === 400 && /thinking/i.test(txt) && !noThinkCfg) { noThinkCfg = true; [res, txt] = await call(false); }
     if (res.status === 404 || (res.status === 429 && /limit: 0/.test(txt)) || (res.status === 400 && /not (found|supported)/i.test(txt))) {
       lastErr = 'AI model not available for this key'; continue;
     }
@@ -343,6 +443,7 @@ async function geminiLoop() {
   if (mode() === 'gemini' && key && video.readyState >= 2 && video.videoWidth && !geminiBusy) {
     geminiBusy = true;
     const t0 = performance.now();
+    if (!geminiBoxes.length) pill('pAI', 'AI Vision: scanning…', true);
     try {
       const boxes = await askGemini(key);
       geminiBoxes = boxes; geminiFailUntil = 0;
@@ -412,6 +513,12 @@ function draw(preds) {
     ctx.strokeRect(z.x * vw, z.y * vh, z.w * vw, z.h * vh);
     ctx.setLineDash([]);
     ctx.fillStyle = col; ctx.fillText(`ROAD ${r}${green === r ? '  GO' : ''}`, z.x * vw + 6, z.y * vh + fs + 4);
+  }
+  if (Date.now() < guideUntil || !refs.length) {
+    const side = Math.min(vw, vh) * 0.6;
+    ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = lw; ctx.setLineDash([lw * 3, lw * 3]);
+    ctx.strokeRect((vw - side) / 2, (vh - side) / 2, side, side); ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fillText('teach area', (vw - side) / 2 + 6, (vh + side) / 2 - 8);
   }
   if (geminiActive()) {
     for (const b of geminiBoxes) {
